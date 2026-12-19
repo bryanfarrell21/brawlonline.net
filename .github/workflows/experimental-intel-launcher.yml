@@ -26,6 +26,19 @@ jobs:
         with:
           ref: ${{ env.SOURCE_REVISION }}
           persist-credentials: false
+      - name: Check the tested Dolphin artifact before compiling
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17310832534" > "$RUNNER_TEMP/dolphin-artifact.json"
+          jq -e --arg sha "$SOURCE_REVISION" '
+            .expired == false and .workflow_run.head_sha == $sha and
+            .workflow_run.id == 50487320668 and .name == "experimental-intel-dolphin"
+          ' "$RUNNER_TEMP/dolphin-artifact.json" || {
+            echo "::error::The tested Dolphin artifact expired or differs from the pinned source. Refresh the Dolphin run and artifact together."
+            exit 1
+          }
       - name: Build the platform-independent game plugin
         run: |
           set -euo pipefail
@@ -76,7 +89,8 @@ jobs:
       # This artifact expires after seven days.
       - uses: actions/download-artifact@v7
         with:
-          name: experimental-intel-dolphin
+          artifact-ids: "17310832534"
+          merge-multiple: true
           run-id: 50487320668
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/dolphin-download
@@ -174,7 +188,9 @@ jobs:
         working-directory: launcher
         run: |
           set -euo pipefail
-          ulimit -n 10240
+          if [[ "$(ulimit -Sn)" != unlimited ]] && (( $(ulimit -Sn) < 10240 )); then
+            ulimit -Sn 10240 || echo "::warning::Keeping the runner file limit"
+          fi
           node src-tauri/packaging/mac/package.mjs --build --app-only \
             --arch x64 --out "$RUNNER_TEMP/launcher-out" \
             --dolphin "$RUNNER_TEMP/dolphin-restored/intel-dolphin" \
@@ -207,6 +223,39 @@ jobs:
           codesign --verify --deep --strict "$app"
           ditto -c -k --sequesterRsrc --keepParent "$app" "$RUNNER_TEMP/Brawl-Online-Intel-Test.zip"
           unzip -tq "$RUNNER_TEMP/Brawl-Online-Intel-Test.zip"
+      - name: Test the extracted ZIP and bundled plugin
+        run: |
+          set -euo pipefail
+          ditto -x -k "$RUNNER_TEMP/Brawl-Online-Intel-Test.zip" "$RUNNER_TEMP/roundtrip"
+          app="$RUNNER_TEMP/roundtrip/Brawl Online Intel Test.app"
+          res="$app/Contents/Resources"
+          codesign --verify --deep --strict "$app"
+          codesign --verify --deep --strict "$res/dolphin/Dolphin.app"
+          test -x "$app/Contents/MacOS/Brawl Online Intel Test"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" = "$VERSION"
+          cmp "$RUNNER_TEMP/plugin/PPOnline.rel" "$res/plugins/PPOnline.rel"
+          python3 - "$res" <<'PY'
+          import hashlib, json, os, sys
+          from pathlib import Path
+          res = Path(sys.argv[1])
+          plugin = (res / "plugins/PPOnline.rel").read_bytes()
+          meta = json.loads((res / "plugins/PPOnline.json").read_text())
+          assert meta["size"] == len(plugin) and meta["sha256"] == hashlib.sha256(plugin).hexdigest(), "Invalid plugin"
+          root = res / "dolphin"
+          manifest = json.loads((root / "dolphin.json").read_text())
+          assert manifest["version"] == os.environ["VERSION"]
+          assert manifest["executable"] == "Dolphin.app/Contents/MacOS/Dolphin"
+          assert os.access(root / manifest["executable"], os.X_OK)
+          # Match the launcher's completeness check, including links as single entries.
+          def files(p):
+              if p.is_symlink() or not p.is_dir():
+                  yield p.stat().st_size
+              else:
+                  for child in p.iterdir():
+                      yield from files(child)
+          sizes = [n for entry in manifest["entries"] for n in files(root / entry)]
+          assert len(sizes) >= manifest["files"] and sum(sizes) >= manifest["size"], "Incomplete bundled Dolphin"
+          PY
       - uses: actions/upload-artifact@v7
         with:
           name: experimental-intel-launcher
