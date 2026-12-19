@@ -1,0 +1,216 @@
+name: Experimental Intel launcher build
+
+# Fork-only, offline proof of concept. No release jobs, signing secrets or deployment.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: experimental-intel-launcher
+  cancel-in-progress: false
+
+env:
+  VERSION: "0.0.0"
+  SOURCE_REVISION: "87de647d5084d8e6fd56cedde2a58afddcdf8bc9"
+
+jobs:
+  plugin:
+    if: github.repository == 'bryanfarrell21/brawlonline.net'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ env.SOURCE_REVISION }}
+          persist-credentials: false
+      - name: Build the platform-independent game plugin
+        run: |
+          set -euo pipefail
+          git submodule update --init --recursive --depth 1 -- game-code
+          python3 tools/gamecode/setup_toolchain.py
+          sh game-code/build.sh
+          test -s game-code/PPOnline/PPOnline.rel
+      - uses: actions/upload-artifact@v7
+        with:
+          name: experimental-intel-plugin
+          path: game-code/PPOnline/PPOnline.rel
+          retention-days: 7
+          if-no-files-found: error
+
+  launcher:
+    if: github.repository == 'bryanfarrell21/brawlonline.net'
+    needs: plugin
+    runs-on: macos-15-intel
+    timeout-minutes: 90
+    env:
+      NODE_OPTIONS: --max-old-space-size=4096
+      MAC_SIGN_IDENTITY: "-"
+      CARGO_BUILD_JOBS: "3"
+      USE_HARD_LINKS: "false"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ env.SOURCE_REVISION }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: launcher/package-lock.json
+      - name: Verify Intel build tools
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          test "$(node -p 'process.arch')" = x64
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustc -vV | grep 'host: x86_64-apple-darwin'
+          xcodebuild -version
+          echo "CARGO_TARGET_DIR=$RUNNER_TEMP/tauri-target" >> "$GITHUB_ENV"
+          df -h .
+      # Reuse the exact tested Dolphin artifact (run 50487320668).
+      # This artifact expires after seven days.
+      - uses: actions/download-artifact@v7
+        with:
+          name: experimental-intel-dolphin
+          run-id: 50487320668
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/dolphin-download
+      - name: Restore and verify the tested Dolphin
+        run: |
+          set -euo pipefail
+          ditto -x -k "$RUNNER_TEMP/dolphin-download/intel-dolphin.zip" "$RUNNER_TEMP/dolphin-restored"
+          dolphin="$RUNNER_TEMP/dolphin-restored/intel-dolphin"
+          for exe in Dolphin dolphin-tool; do
+            lipo "$dolphin/Dolphin.app/Contents/MacOS/$exe" -verify_arch x86_64
+          done
+          codesign --verify --deep --strict "$dolphin/Dolphin.app"
+          test "$(node -p 'require(process.argv[1]).version' "$dolphin/dolphin.json")" = "$VERSION"
+          test -f "$dolphin/COPYING"
+      - uses: actions/download-artifact@v7
+        with:
+          name: experimental-intel-plugin
+          path: ${{ runner.temp }}/plugin
+      - name: Stamp test version
+        run: bash .github/scripts/stamp-version.sh "$VERSION"
+      - name: Prepare isolated offline identity (checkout only)
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          name = "Brawl Online Intel Test"
+          app_id = "net.brawlonline.launcher.inteltest"
+          local = "http://127.0.0.1:1"
+          root = Path("launcher")
+
+          # Modify identifiers only in this disposable build checkout, never the branch.
+          for rel in ("package.json", "release/app/package.json", "electron-builder.json",
+                      "src-tauri/app/tauri.conf.json"):
+              p = root / rel
+              data = json.loads(p.read_text())
+              assert data["productName"] == "Brawl Online", rel
+              data["productName"] = name
+              if rel == "electron-builder.json":
+                  data["appId"] = app_id
+                  data["protocols"] = []
+                  data["fileAssociations"] = []
+                  data["mac"]["fileAssociations"] = []
+                  data["publish"]["url"] = local
+              if rel.endswith("tauri.conf.json"):
+                  data["identifier"] = app_id
+              p.write_text(json.dumps(data, indent=2) + "\n")
+
+          def replace(rel, pairs):
+              p = root / rel
+              s = p.read_text()
+              for old, new in pairs:
+                  assert old in s, (rel, old)
+                  s = s.replace(old, new, 1)
+              p.write_text(s)
+          replace("src/common/product.ts", [
+              ('PRODUCT_NAME = "Brawl Online"', 'PRODUCT_NAME = "' + name + '"'),
+              ('= ["PlusOnline"]', '= []'),
+              ('APP_ID = "net.brawlonline.launcher"', 'APP_ID = "' + app_id + '"'),
+              ('MAC_SELF_UPDATE = true', 'MAC_SELF_UPDATE = false'),
+          ])
+          replace("src-tauri/crates/common/src/product.rs", [
+              ('PRODUCT_NAME: &str = "Brawl Online"', 'PRODUCT_NAME: &str = "' + name + '"'),
+              ('PRODUCT_SLUG: &str = "brawl-online"', 'PRODUCT_SLUG: &str = "brawl-online-intel-test"'),
+              ('= &["PlusOnline"]', '= &[]'),
+              ('APP_ID: &str = "net.brawlonline.launcher"', 'APP_ID: &str = "' + app_id + '"'),
+              ('MAC_SELF_UPDATE: bool = true', 'MAC_SELF_UPDATE: bool = false'),
+          ])
+          replace("src-tauri/app/src/env.rs", [
+              ('PRODUCT_NAME: &str = "Brawl Online"', 'PRODUCT_NAME: &str = "' + name + '"'),
+          ])
+          PY
+          cat > "$RUNNER_TEMP/staging-env.json" <<'JSON'
+          {
+            "PPO_TEST_MODE": "1",
+            "PPO_ACCOUNTS_URL": "http://127.0.0.1:1",
+            "PPO_WEBSITE_URL": "http://127.0.0.1:1",
+            "PPO_MM_HOST": "127.0.0.1",
+            "PPO_UPDATES_URL": "http://127.0.0.1:1"
+          }
+          JSON
+      - name: Install launcher dependencies
+        working-directory: launcher
+        run: npm ci --no-audit --no-fund
+      - name: Generate fork-only placeholder rank badges
+        # Upstream supports placeholders for forks; its CI guard is for releases.
+        run: env -u CI -u RANK_BADGES_TOKEN bash tools/rank-badges/fetch_badges.sh
+      - name: Stage game plugin
+        working-directory: launcher
+        env:
+          PPO_PLUGIN_PATH: ${{ runner.temp }}/plugin/PPOnline.rel
+        run: npm run stage:plugin
+      - name: Build and package the native Intel launcher
+        working-directory: launcher
+        run: |
+          set -euo pipefail
+          ulimit -n 10240
+          node src-tauri/packaging/mac/package.mjs --build --app-only \
+            --arch x64 --out "$RUNNER_TEMP/launcher-out" \
+            --dolphin "$RUNNER_TEMP/dolphin-restored/intel-dolphin" \
+            --staging-env "$RUNNER_TEMP/staging-env.json" \
+            --updater-cache-dir brawl-online-intel-test-updater
+      - name: Verify and ZIP the experiment
+        run: |
+          set -euo pipefail
+          app="$RUNNER_TEMP/launcher-out/mac/Brawl Online Intel Test.app"
+          res="$app/Contents/Resources"
+          exe="$app/Contents/MacOS/Brawl Online Intel Test"
+          test -x "$exe"
+          lipo "$exe" -verify_arch x86_64
+          for f in LICENSE NOTICE dolphin/COPYING dolphin/dolphin.json \
+            plugins/PPOnline.rel plugins/PPOnline.json dist/renderer/index.html \
+            dist/renderer/i18n/en.json dist/tauri/bridge.js staging-env.json app-update.yml; do
+            test -s "$res/$f"
+          done
+          test "$(node -p 'require(process.argv[1]).version' "$res/dolphin/dolphin.json")" = "$VERSION"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist")" = net.brawlonline.launcher.inteltest
+          grep -qx 'url: http://127.0.0.1:1' "$res/app-update.yml"
+          grep -qx 'updaterCacheDirName: brawl-online-intel-test-updater' "$res/app-update.yml"
+          cmp "$RUNNER_TEMP/staging-env.json" "$res/staging-env.json"
+          find "$app" -type f -print0 > "$RUNNER_TEMP/launcher-files"
+          while IFS= read -r -d '' binary; do
+            if [[ "$(file -b "$binary")" == Mach-O* ]]; then
+              lipo "$binary" -verify_arch x86_64
+            fi
+          done < "$RUNNER_TEMP/launcher-files"
+          codesign --verify --deep --strict "$app"
+          ditto -c -k --sequesterRsrc --keepParent "$app" "$RUNNER_TEMP/Brawl-Online-Intel-Test.zip"
+          unzip -tq "$RUNNER_TEMP/Brawl-Online-Intel-Test.zip"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: experimental-intel-launcher
+          path: ${{ runner.temp }}/Brawl-Online-Intel-Test.zip
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
