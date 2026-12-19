@@ -21,7 +21,6 @@ jobs:
       VERSION: "0.0.0"
       JOBS: "3"
       CCACHE_MAXSIZE: 2G
-      CI_CACHE: ${{ runner.temp }}/intel-ci-cache
       MAC_SIGN_IDENTITY: "-"
     steps:
       - uses: actions/checkout@v6
@@ -36,6 +35,7 @@ jobs:
       - name: Prepare Intel build tools
         run: |
           set -euo pipefail
+          echo "CI_CACHE=$RUNNER_TEMP/intel-ci-cache" >> "$GITHUB_ENV"
           test "$(uname -m)" = x86_64
           xcodebuild -version
           command -v cmake
