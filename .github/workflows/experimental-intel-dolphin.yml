@@ -1,0 +1,87 @@
+name: Experimental Intel Dolphin build
+
+# Offline-only proof of concept. No signing secrets, releases, or deployment.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: experimental-intel-dolphin-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  dolphin:
+    if: github.repository == 'bryanfarrell21/brawlonline.net'
+    runs-on: macos-15-intel
+    timeout-minutes: 150
+    env:
+      # Deliberately not a production/matchmaking version.
+      VERSION: "0.0.0"
+      JOBS: "3"
+      CCACHE_MAXSIZE: 2G
+      CI_CACHE: ${{ runner.temp }}/intel-ci-cache
+      MAC_SIGN_IDENTITY: "-"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+
+      - name: Prepare Intel build tools
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          xcodebuild -version
+          command -v cmake
+          command -v python3
+          brew install ninja ccache
+          df -h .
+
+      - name: Stamp experimental offline version
+        run: bash .github/scripts/stamp-version.sh "$VERSION"
+
+      - name: Build and stage Intel Dolphin
+        run: |
+          bash .github/scripts/build-dolphin-macos.sh \
+            "$VERSION" "$RUNNER_TEMP/intel-dolphin" x86_64
+
+      - name: Verify architecture and code signature
+        run: |
+          set -euo pipefail
+          app="$RUNNER_TEMP/intel-dolphin/Dolphin.app"
+          test -x "$app/Contents/MacOS/Dolphin"
+          test -x "$app/Contents/MacOS/dolphin-tool"
+          while IFS= read -r -d '' binary; do
+            if [[ "$(file -b "$binary")" == Mach-O* ]]; then
+              lipo -verify_arch x86_64 "$binary"
+            fi
+          done < <(find "$app" -type f -print0)
+          codesign --verify --deep --strict "$app"
+          ditto -c -k --sequesterRsrc --keepParent \
+            "$RUNNER_TEMP/intel-dolphin" "$RUNNER_TEMP/intel-dolphin.zip"
+
+      - name: Upload offline test artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: experimental-intel-dolphin
+          path: ${{ runner.temp }}/intel-dolphin.zip
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Upload CMake diagnostics if build fails
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: intel-dolphin-build-diagnostics
+          path: |
+            ${{ runner.temp }}/intel-ci-cache/dolphin-build-macos-x86_64.configure.log
+            ${{ runner.temp }}/intel-ci-cache/dolphin-build-macos-x86_64/CMakeFiles/CMakeConfigureLog.yaml
+          retention-days: 7
+          if-no-files-found: ignore
