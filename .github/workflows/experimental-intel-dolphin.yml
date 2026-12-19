@@ -42,9 +42,17 @@ jobs:
           echo "CI_CACHE=$RUNNER_TEMP/intel-ci-cache" >> "$GITHUB_ENV"
           test "$(uname -m)" = x86_64
           xcodebuild -version
-          command -v cmake
-          command -v python3
+          for tool in cmake python3 ninja file lipo codesign ditto unzip; do
+            command -v "$tool"
+          done
           ninja --version
+          # Exercise the final checks before spending time compiling Dolphin.
+          probe="$RUNNER_TEMP/intel-probe"
+          mkdir -p "$probe"
+          cp /bin/ls "$probe/ls"
+          lipo "$probe/ls" -verify_arch x86_64
+          ditto -c -k --sequesterRsrc --keepParent "$probe" "$probe.zip"
+          unzip -tq "$probe.zip"
           # The Intel runner already has Ninja, CMake and Python.
           # Use the same pinned upstream ccache binary as Brawlback-Dolphin's CI;
           # Homebrew's current Intel formula builds LLVM and Rust from source.
@@ -73,14 +81,29 @@ jobs:
           app="$RUNNER_TEMP/intel-dolphin/Dolphin.app"
           test -x "$app/Contents/MacOS/Dolphin"
           test -x "$app/Contents/MacOS/dolphin-tool"
+          # Check both required executables even if file cannot classify them.
+          for exe in Dolphin dolphin-tool; do
+            lipo "$app/Contents/MacOS/$exe" -verify_arch x86_64
+          done
+          find "$app" -type f -print0 > "$RUNNER_TEMP/intel-files"
           while IFS= read -r -d '' binary; do
-            if [[ "$(file -b "$binary")" == Mach-O* ]]; then
-              lipo "$binary" -verify_arch x86_64
+            kind="$(file -b "$binary")"
+            if [[ "$kind" == Mach-O* ]]; then
+              lipo "$binary" -verify_arch x86_64 || {
+                echo "::error::Intel verification failed for $binary ($kind)"
+                exit 1
+              }
             fi
-          done < <(find "$app" -type f -print0)
+          done < "$RUNNER_TEMP/intel-files"
           codesign --verify --deep --strict "$app"
+          test -s "$RUNNER_TEMP/intel-dolphin/dolphin.json"
+
+      - name: Package and test offline ZIP
+        run: |
+          set -euo pipefail
           ditto -c -k --sequesterRsrc --keepParent \
             "$RUNNER_TEMP/intel-dolphin" "$RUNNER_TEMP/intel-dolphin.zip"
+          unzip -tq "$RUNNER_TEMP/intel-dolphin.zip"
 
       - name: Upload offline test artifact
         uses: actions/upload-artifact@v7
